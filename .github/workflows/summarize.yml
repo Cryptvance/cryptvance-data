@@ -26,6 +26,8 @@ jobs:
         run: |
           cat > summarize.py <<'PYEOF'
           import json, os, re, sys, time, datetime, urllib.request, urllib.error
+          import xml.etree.ElementTree as ET
+          from email.utils import parsedate_to_datetime
 
           KEY = os.environ.get('GROQ_API_KEY', '').strip()
           MODEL = os.environ.get('GROQ_MODEL', 'llama-3.1-8b-instant').strip()
@@ -48,14 +50,28 @@ jobs:
               return out or '0'
 
 
-          def get_json(url, tries=3):
+          FEEDS = ['https://cointelegraph.com/rss', 'https://www.coindesk.com/arc/outboundfeeds/rss/',
+                   'https://decrypt.co/feed', 'https://bitcoinmagazine.com/feed']
+
+
+          def get_feed(url, tries=2):
+              """Read one RSS feed. Returns a list of (published_ts, link, title, excerpt)."""
               for i in range(tries):
                   try:
                       with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=20) as r:
-                          return json.load(r)
+                          root = ET.fromstring(r.read())
+                      out = []
+                      for it in root.iter('item'):
+                          g = lambda k: (it.findtext(k) or '').strip()
+                          try:
+                              ts = int(parsedate_to_datetime(g('pubDate')).timestamp())
+                          except Exception:
+                              ts = 0
+                          out.append((ts, g('link'), clean(g('title')), clean(g('description'))))
+                      return out
                   except Exception as e:
-                      print('fetch failed', url, e); time.sleep(3)
-              return None
+                      print('feed failed', url, e); time.sleep(3)
+              return []
 
 
           def clean(s):
@@ -103,13 +119,15 @@ jobs:
                   old = json.load(open(OUT)).get('items', {})
               except Exception:
                   old = {}
-              news = get_json('https://min-api.cryptocompare.com/data/v2/news/?lang=EN')
-              stories = (news or {}).get('Data') or []
+              stories = []
+              for f in FEEDS:
+                  got = get_feed(f); print(f, len(got)); stories += got
               todo = []
-              for n in stories:
-                  u, t = n.get('url', ''), clean(n.get('title'))
-                  if u.startswith('https://') and t and sid(u) not in old:
-                      todo.append((int(n.get('published_on') or 0), sid(u), u, t, clean(n.get('body'))))
+              seen = set()
+              for ts, u, t, body in stories:
+                  k = sid(u) if u.startswith('https://') else ''
+                  if k and t and k not in old and k not in seen:
+                      seen.add(k); todo.append((ts, k, u, t, body))
               todo.sort(reverse=True)
               print('stories', len(stories), 'new', len(todo))
               done = 0
@@ -121,7 +139,7 @@ jobs:
                       old[k] = {'s': s, 't': ts}; done += 1
                   time.sleep(2.5)                # stay under 30 requests per minute
               newest = sorted(old.items(), key=lambda kv: kv[1].get('t', 0), reverse=True)[:KEEP]
-              out = {'updated': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'), 'items': dict(newest)}
+              out = {'updated': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'items': dict(newest)}
               if done or not os.path.exists(OUT):
                   json.dump(out, open(OUT, 'w'), ensure_ascii=False, separators=(',', ':'))
               print('summarised', done)
