@@ -86,10 +86,17 @@ jobs:
                     "Reply with the summary only.")
 
 
-          def summarise(title, body):
-              payload = {'model': MODEL, 'temperature': 0.2, 'max_tokens': 140,
+          MODELS = [m.strip() for m in os.environ.get('GROQ_MODELS', 'llama-3.1-8b-instant,llama-3.3-70b-versatile,openai/gpt-oss-20b').split(',') if m.strip()]
+          dead = set()   # models Groq refused for this account in this run
+
+
+          def ask(model, title, body):
+              """One request. Returns text, '' (unusable answer), 'SKIP' (model not usable) or None (stop the run)."""
+              payload = {'model': model, 'temperature': 0.2, 'max_tokens': 140,
                          'messages': [{'role': 'system', 'content': SYSTEM},
                                       {'role': 'user', 'content': '<story>\nHeadline: %s\nExcerpt: %s\n</story>' % (title, body[:1200])}]}
+              if model.startswith('openai/gpt-oss'):
+                  payload['max_tokens'] = 700; payload['reasoning_effort'] = 'low'; payload.pop('temperature')
               req = urllib.request.Request('https://api.groq.com/openai/v1/chat/completions', data=json.dumps(payload).encode(),
                                            headers={'Authorization': 'Bearer ' + KEY, 'Content-Type': 'application/json', **UA})
               for attempt in range(3):
@@ -97,19 +104,33 @@ jobs:
                       with urllib.request.urlopen(req, timeout=40) as r:
                           text = json.load(r)['choices'][0]['message']['content']
                       text = clean(text).strip('"\u201c\u201d ')
-                      if 40 <= len(text) <= 450 and 'http' not in text.lower():
-                          return text
-                      return ''
+                      return text if 40 <= len(text) <= 450 and 'http' not in text.lower() else ''
                   except urllib.error.HTTPError as e:
+                      detail = ''
+                      try: detail = e.read().decode('utf-8', 'replace')[:300]
+                      except Exception: pass
                       if e.code == 429:
                           wait = min(int(e.headers.get('retry-after', '20') or 20), 60)
                           print('rate limited, wait', wait)
                           if attempt == 2: return None
                           time.sleep(wait); continue
-                      print('http error', e.code); return ''
+                      print('http error', e.code, model, detail)
+                      if e.code == 401: return None          # bad key: stop
+                      if e.code in (400, 403, 404): return 'SKIP'
+                      return ''
                   except Exception as e:
                       print('error', e); time.sleep(3)
               return ''
+
+
+          def summarise(title, body):
+              for m in MODELS:
+                  if m in dead: continue
+                  r = ask(m, title, body)
+                  if r == 'SKIP':
+                      dead.add(m); continue
+                  return r
+              return None   # no model works for this account
 
 
           def main():
